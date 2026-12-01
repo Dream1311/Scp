@@ -1,0 +1,535 @@
+--[[ ============================================================
+     SCP: Breach ESP  (v4)
+     No console, no key bindings. Edit the CFG table below and re-run the script.
+
+     Team colors:   NTF blue, CHAOS orange, SCP red, DZ / Class D orange,
+                    SCI cyan, SPEC gray, ARENA purple
+     Item colors:   gun red, keycards yellow, heal green, armor purple
+
+     Unload from the executor console:  _G.esp_unload()
+     ============================================================ ]]
+
+local CFG = {
+    esp        = true,     -- player ESP on/off
+    box        = true,     -- box around players
+    name       = true,     -- player name
+    roleText   = true,     -- role under the name
+    hp         = true,     -- health bar
+    dist       = true,     -- distance
+    tracer     = false,    -- line from screen bottom to player
+    hideSpec   = true,     -- hide spectators / dead players
+    hideMyTeam = false,    -- hide your own team
+    colorMode  = "team",   -- "team" | "role" | "static"
+    staticRGB  = { 255, 80, 80 },  -- used when colorMode = "static"
+    rainbow    = false,    -- rainbow color when colorMode = "static"
+    maxDist    = 400,      -- player ESP range (studs)
+    items      = true,     -- item ESP on/off
+    itemRange  = 200,      -- item ESP range (studs)
+    scan       = 5,        -- seconds between player / item scans
+}
+_G.esp_cfg = CFG
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp         = Players.LocalPlayer
+
+local FONT      = 2        -- Plex
+local POOL      = 48       -- max players drawn at once
+local ITEM_POOL = 128      -- max items drawn at once
+local running   = true
+local cfgVer    = 0        -- bumped when settings change, slots get reapplied
+local targets   = {}
+local itemTargets = {}
+
+--====================== COLORS ==========================
+local TEAM_COLORS = {
+    NTF   = {  80, 170, 255 },
+    CHAOS = { 255, 130,  40 },
+    SCP   = { 255,  45,  90 },
+    DZ    = { 255, 140,  40 },   -- Class D: orange
+    SCI   = {  90, 225, 255 },
+    SPEC  = { 150, 150, 160 },
+    ARENA = { 230, 120, 255 },
+}
+local ROLE_PREFIX = {
+    SCP = "SCP", Chaos = "CHAOS", NTF = "NTF", DZ = "DZ", D = "DZ",
+    Dclass = "DZ", ClassD = "DZ", DClass = "DZ",
+    SCI = "SCI", Spectator = "SPEC", ArenaParticipant = "ARENA",
+}
+local TEAM_ALIAS = { D = "DZ", DCLASS = "DZ", CLASSD = "DZ" }
+
+local colorCache = {}
+local function hashOf(s)
+    local h = 0
+    for i = 1, #s do h = (h * 31 + s:byte(i)) % 100000 end
+    return h
+end
+
+-- shade for a key is computed once and cached as a Color3
+local function color3(team, key)
+    local c = colorCache[key]
+    if c then return c end
+    local base = TEAM_COLORS[team] or { 200, 200, 200 }
+    local hh = hashOf(key)
+    local f = 0.15 + (hh % 30) / 100
+    local r, g, b = base[1], base[2], base[3]
+    if hh % 2 == 0 then
+        r = r + (255 - r) * f; g = g + (255 - g) * f; b = b + (255 - b) * f
+    else
+        r = r * (1 - f); g = g * (1 - f); b = b * (1 - f)
+    end
+    c = Color3.fromRGB(math.floor(r), math.floor(g), math.floor(b))
+    colorCache[key] = c
+    return c
+end
+
+local function teamColor(team)
+    local key = TEAM_ALIAS[string.upper(tostring(team or ""))] or team or "?"
+    return color3(key, "team:" .. tostring(key))
+end
+
+local function roleColor(role, team)
+    local p = tostring(role or "?"):match("^([%a]+)") or "?"
+    local key = ROLE_PREFIX[p] or TEAM_ALIAS[string.upper(tostring(team or ""))] or team or "?"
+    return color3(key, "role:" .. tostring(role))
+end
+
+-- 21 ready-made health bar colors: red -> green
+local HP_COLS = {}
+for i = 0, 20 do
+    local f = i / 20
+    HP_COLS[i] = Color3.fromRGB(math.floor(255 * (1 - f)), math.floor(255 * f), 60)
+end
+
+--====================== ITEMS ==============================
+local ITEM_COLORS = {
+    gun   = Color3.fromRGB(255,  90,  90),
+    key   = Color3.fromRGB(255, 225,  60),  -- all keycards are yellow
+    heal  = Color3.fromRGB( 90, 255, 130),
+    armor = Color3.fromRGB(190, 120, 255),
+}
+
+local function classifyItem(name)
+    local n = name:lower()
+    if n:find("keycard") then return "key" end
+    if n:find("coin") or n:find("drink") or n:find("hamburger") or n:find("hand_key") then return nil end
+    if n:find("medkit") or n:find("pills") or n:find("syringe") or n:find("adrenaline") then return "heal" end
+    if n:find("armor") then return "armor" end
+    if n:find("flashlight") or n:find("nightvision") or n:find("gasmask")
+        or n:find("radio") or n:find("toolkit") or n:find("tazer")
+        or n:find("screwdriver") or n:find("battery") or n:find("nav") then
+        return nil
+    end
+    if n:find("^cw_") or n:find("weapon_") then return "gun" end
+    return nil
+end
+
+local KEY_PREFIX = { guard = "Guard", sci = "SCI", security = "Security" }
+local function keycardLabel(name)
+    local n = name:lower()
+    local prefix, lvl = n:match("^breach_keycard_(%a+)_(%d+)$")
+    if prefix then
+        return (KEY_PREFIX[prefix] or prefix:sub(1, 1):upper() .. prefix:sub(2)) .. " Key " .. lvl
+    end
+    local lv = n:match("^breach_keycard_(%d+)$")
+    if lv then return "Key " .. lv end
+    return "Key"
+end
+
+local DROP_WORDS = {
+    cw = true, kk = true, ins2 = true, cstm = true, item = true,
+    weapon = true, breach = true, melee = true, breachmelee = true,
+    armor = true, cultist = true, semisniper = true,
+}
+local function prettyItem(name)
+    local parts = {}
+    for w in name:gmatch("[^_]+") do
+        local lw = w:lower()
+        if not DROP_WORDS[lw] and not lw:match("^%d+$") then
+            parts[#parts + 1] = lw
+        end
+    end
+    local s = table.concat(parts, " ")
+    if s == "" then s = name:lower() end
+    return s
+end
+
+--====================== DRAWING POOLS ==========================
+local function newText(size)
+    local t = Drawing.new("Text")
+    t.Size = size
+    t.Center = true
+    t.Outline = true
+    t.Font = FONT
+    t.Transparency = 1
+    t.Visible = false
+    return t
+end
+
+local pool = {}
+for i = 1, POOL do
+    local box = Drawing.new("Square")
+    box.Thickness = 1
+    box.Filled = false
+    box.Transparency = 1
+    box.Visible = false
+
+    local bg = Drawing.new("Square")
+    bg.Filled = true
+    bg.Color = Color3.fromRGB(15, 15, 15)
+    bg.Transparency = 0.35
+    bg.Visible = false
+
+    local fill = Drawing.new("Square")
+    fill.Filled = true
+    fill.Visible = false
+
+    local tr = Drawing.new("Line")
+    tr.Thickness = 1
+    tr.Transparency = 0.5
+    tr.Visible = false
+
+    pool[i] = {
+        box = box, bg = bg, fill = fill, tr = tr,
+        nm = newText(14), rl = newText(12), dst = newText(12),
+        on = false, ver = -1, lastD = nil, lastCol = nil, lastHp = nil,
+    }
+end
+
+local itemDraws = {}
+for i = 1, ITEM_POOL do
+    itemDraws[i] = { t = newText(13), on = false, ver = -1, lastText = nil, lastCol = nil, lastBucket = nil }
+end
+
+local function currentStaticColor(dt)
+    if CFG.rainbow then
+        _G.esp_hue = ((_G.esp_hue or 0) + dt * 0.15) % 1
+        return Color3.fromHSV(_G.esp_hue, 0.8, 1)
+    end
+    local c = CFG.staticRGB
+    return Color3.fromRGB(c[1], c[2], c[3])
+end
+
+--======================= COLLECTORS ============================
+local function collectItems(camPos)
+    local out = {}
+    for _, folderName in ipairs({ "Items", "Armor" }) do
+        local f = workspace:FindFirstChild(folderName)
+        if f then
+            for _, ch in ipairs(f:GetChildren()) do
+                local ok, pos = pcall(function() return ch.Position end)
+                if ok and pos then
+                    local cat = classifyItem(ch.Name)
+                    if cat then
+                        local label = prettyItem(ch.Name)
+                        if cat == "key" then label = keycardLabel(ch.Name) end
+                        out[#out + 1] = {
+                            part  = ch,
+                            label = label,
+                            col   = ITEM_COLORS[cat] or ITEM_COLORS.gun,
+                            dist  = (pos - camPos).Magnitude,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    itemTargets = out
+end
+
+local function collectPlayers(camPos)
+    local out = {}
+    local myTeam = lp:GetAttribute("Team")
+    local myRole = lp:GetAttribute("Role")
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            local char = plr.Character
+            local hum  = char and char:FindFirstChildOfClass("Humanoid")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+
+            if char and hum and root and hum.Health > 0 then
+                local team = plr:GetAttribute("Team")
+                local role = plr:GetAttribute("Role")
+
+                local skip = false
+                if CFG.hideSpec and team == "SPEC" and myRole ~= "Spectator" then
+                    skip = true
+                elseif CFG.hideMyTeam and myTeam and team == myTeam and team ~= "SPEC" then
+                    skip = true
+                end
+
+                if not skip then
+                    local head, minY, maxY, maxXZ = nil, math.huge, -math.huge, 0
+
+                    local function scan(parent, depth)
+                        for _, ch in ipairs(parent:GetChildren()) do
+                            local pos = ch.Position
+                            if pos then
+                                local sz = ch.Size or Vector3.new(1, 1, 1)
+                                local lo = pos.Y - sz.Y * 0.5
+                                local hi = pos.Y + sz.Y * 0.5
+                                if lo < minY then minY = lo end
+                                if hi > maxY then maxY = hi end
+                                local w = math.max(sz.X, sz.Z) * 0.5
+                                if w > maxXZ then maxXZ = w end
+                                if ch.Name == "Head" and not head then head = ch end
+                            elseif depth < 3 then
+                                scan(ch, depth + 1)
+                            end
+                        end
+                    end
+                    scan(char, 1)
+
+                    if head and maxY > minY then
+                        local rp = root.Position
+                        local team0, role0 = team or "?", role or "?"
+                        out[#out + 1] = {
+                            name  = plr.Name,
+                            role  = role0,
+                            root  = root,
+                            head  = head,
+                            hum   = hum,
+                            maxhp = math.max(hum.MaxHealth, 1),
+                            tcol  = teamColor(team0),
+                            rcol  = roleColor(role0, team0),
+                            top   = maxY - head.Position.Y,
+                            bot   = rp.Y - minY,
+                            asp   = math.clamp((maxXZ * 2) / (maxY - minY), 0.25, 0.85),
+                            dist  = (rp - camPos).Magnitude,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    targets = out
+end
+
+local function collect()
+    local cam = workspace.CurrentCamera
+    local camPos = cam and cam.CFrame.Position or Vector3.new(0, 0, 0)
+    collectPlayers(camPos)
+    collectItems(camPos)
+end
+
+--====================== SLOT HELPERS ==========================
+local function applyPlayerVis(e)
+    e.box.Visible = CFG.box
+    e.nm.Visible = CFG.name
+    e.rl.Visible = CFG.roleText
+    e.dst.Visible = CFG.dist
+    e.bg.Visible = CFG.hp
+    e.fill.Visible = CFG.hp
+    e.tr.Visible = CFG.tracer
+    e.ver = cfgVer
+end
+
+local function hidePlayerSlot(e)
+    if e.on then
+        e.box.Visible = false
+        e.nm.Visible = false
+        e.rl.Visible = false
+        e.dst.Visible = false
+        e.bg.Visible = false
+        e.fill.Visible = false
+        e.tr.Visible = false
+        e.on = false
+    end
+end
+
+local function hideItemSlot(e)
+    if e.on then
+        e.t.Visible = false
+        e.on = false
+    end
+end
+
+--========================== RENDER ============================
+local visibleNow = 0
+
+local conn
+conn = RunService.RenderStepped:Connect(function(dt)
+    if not running then return end
+
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local camPos = cam and cam.CFrame.Position or Vector3.new(0, 0, 0)
+    local staticCol = currentStaticColor(dt)
+
+    --==================== PLAYERS ====================
+    local n = 0
+    if CFG.esp then
+        local list = targets
+        local maxD2 = CFG.maxDist * CFG.maxDist
+        local ox, oy, oz = camPos.X, camPos.Y, camPos.Z
+        for i = 1, #list do
+            if n >= POOL then break end
+            local t = list[i]
+            local rootPos = t.root.Position
+            local dx, dy, dz = rootPos.X - ox, rootPos.Y - oy, rootPos.Z - oz
+            local d2 = dx * dx + dy * dy + dz * dz
+
+            if d2 <= maxD2 and t.root.Parent ~= nil and t.hum.Health > 0 then
+                local s1, v1 = WorldToScreen(t.head.Position + Vector3.new(0, t.top, 0))
+                local s2, v2 = WorldToScreen(rootPos - Vector3.new(0, t.bot, 0))
+                if v1 and v2 then
+                    local h = s2.Y - s1.Y
+                    if h > 8 and h < vp.Y * 2 then
+                        n = n + 1
+                        local e = pool[n]
+                        if e.ver ~= cfgVer or not e.on then applyPlayerVis(e) end
+                        e.on = true
+
+                        local col
+                        if CFG.colorMode == "team" then
+                            col = t.tcol
+                        elseif CFG.colorMode == "role" then
+                            col = t.rcol
+                        else
+                            col = staticCol
+                        end
+
+                        local w = math.clamp(h * t.asp, 8, 500)
+                        local x = s1.X - w * 0.5
+
+                        if CFG.box then
+                            e.box.Color = col
+                            e.box.Position = Vector2.new(x, s1.Y)
+                            e.box.Size = Vector2.new(w, h)
+                        end
+
+                        if CFG.name then
+                            if e.nm.Text ~= t.name then e.nm.Text = t.name end
+                            e.nm.Position = Vector2.new(s1.X, s1.Y - 16)
+                        end
+
+                        if CFG.roleText then
+                            if e.rl.Text ~= t.role then e.rl.Text = t.role end
+                            e.rl.Position = Vector2.new(s1.X, s1.Y - 31)
+                        end
+
+                        if CFG.dist then
+                            local dd = math.floor(math.sqrt(d2))
+                            if e.lastD ~= dd then
+                                e.lastD = dd
+                                e.dst.Text = dd .. " m"
+                            end
+                            e.dst.Position = Vector2.new(s1.X, s2.Y + 2)
+                        end
+
+                        if e.lastCol ~= col then
+                            e.lastCol = col
+                            e.nm.Color = col
+                            e.rl.Color = col
+                            e.dst.Color = col
+                        end
+
+                        if CFG.hp then
+                            local frac = math.clamp(t.hum.Health / t.maxhp, 0, 1)
+                            local bucket = math.floor(frac * 20 + 0.5)
+                            local bx = x - 6
+                            e.bg.Position = Vector2.new(bx, s1.Y)
+                            e.bg.Size = Vector2.new(3, h)
+                            if e.lastHp ~= bucket then
+                                e.lastHp = bucket
+                                e.fill.Color = HP_COLS[bucket]
+                            end
+                            e.fill.Position = Vector2.new(bx, s1.Y + h * (1 - frac))
+                            e.fill.Size = Vector2.new(3, math.max(h * frac, 0.5))
+                        end
+
+                        if CFG.tracer then
+                            e.tr.From = Vector2.new(vp.X * 0.5, vp.Y)
+                            e.tr.To = Vector2.new(s2.X, s2.Y)
+                            e.tr.Color = col
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for i = n + 1, POOL do hidePlayerSlot(pool[i]) end
+    visibleNow = n
+
+    --==================== ITEMS ====================
+    local ni = 0
+    if CFG.items then
+        local items = itemTargets
+        local ir = CFG.itemRange
+        local ir2 = ir * ir
+        local ox, oy, oz = camPos.X, camPos.Y, camPos.Z
+        for i = 1, #items do
+            if ni >= ITEM_POOL then break end
+            local it = items[i]
+            if it.part.Parent ~= nil then
+                local pp = it.part.Position
+                local ex, ey, ez = pp.X - ox, pp.Y - oy, pp.Z - oz
+                local d2 = ex * ex + ey * ey + ez * ez
+                if d2 <= ir2 then
+                    local s, v = WorldToScreen(pp + Vector3.new(0, 0.6, 0))
+                    if v then
+                        ni = ni + 1
+                        local slot = itemDraws[ni]
+                        local t = slot.t
+                        if slot.ver ~= cfgVer or not slot.on then
+                            slot.ver = cfgVer
+                            t.Visible = true
+                        end
+                        slot.on = true
+
+                        local d = math.floor(math.sqrt(d2))
+                        local text = it.label .. "  " .. d .. "m"
+                        if slot.lastText ~= text then
+                            slot.lastText = text
+                            t.Text = text
+                        end
+                        if slot.lastCol ~= it.col then
+                            slot.lastCol = it.col
+                            t.Color = it.col
+                        end
+                        local bucket = math.floor((d2 / ir2) * 4)
+                        if slot.lastBucket ~= bucket then
+                            slot.lastBucket = bucket
+                            t.Transparency = math.clamp(1 - (bucket / 4) * 0.75, 0.25, 1)
+                        end
+                        t.Position = Vector2.new(s.X, s.Y)
+                    end
+                end
+            end
+        end
+    end
+    for i = ni + 1, ITEM_POOL do hideItemSlot(itemDraws[i]) end
+end)
+
+--=========================== SCAN LOOP ===========================
+task.spawn(function()
+    while running do
+        local ok, err = pcall(collect)
+        if not ok then warn("[ESP] scan error: " .. tostring(err)) end
+        task.wait(CFG.scan or 5)
+    end
+end)
+
+--=========================== UNLOAD ===========================
+_G.esp_unload = function()
+    running = false
+    if conn then pcall(function() conn:Disconnect() end) end
+    for i = 1, POOL do
+        local e = pool[i]
+        for _, k in ipairs({ "box", "nm", "rl", "dst", "bg", "fill", "tr" }) do
+            pcall(function() e[k]:Remove() end)
+        end
+    end
+    for i = 1, ITEM_POOL do
+        pcall(function() itemDraws[i].t:Remove() end)
+    end
+    _G.esp_cfg = nil
+    print("[ESP] unloaded")
+end
+
+_G.esp_debug = function() return #targets, visibleNow end
+print("[ESP] loaded. Edit the CFG table to change settings. Unload: _G.esp_unload()")
