@@ -1,6 +1,6 @@
 --[[ ============================================================
      SCP: Breach ESP  (v4)
-     No console, no key bindings. Edit the CFG table below and re-run the script.
+
 
      Team colors:   NTF blue, CHAOS orange, SCP red, DZ / Class D orange,
                     SCI cyan, SPEC gray, ARENA purple
@@ -17,7 +17,6 @@ local CFG = {
     hp         = true,     -- health bar
     dist       = true,     -- distance
     tracer     = false,    -- line from screen bottom to player
-    hideSpec   = true,     -- hide spectators / dead players
     hideMyTeam = false,    -- hide your own team
     colorMode  = "team",   -- "team" | "role" | "static"
     staticRGB  = { 255, 80, 80 },  -- used when colorMode = "static"
@@ -253,10 +252,9 @@ local function collectPlayers(camPos)
                 local team = plr:GetAttribute("Team")
                 local role = plr:GetAttribute("Role")
 
-                local skip = false
-                if CFG.hideSpec and team == "SPEC" and myRole ~= "Spectator" then
-                    skip = true
-                elseif CFG.hideMyTeam and myTeam and team == myTeam and team ~= "SPEC" then
+                -- spectators are never shown
+                local skip = (team == "SPEC" or role == "Spectator")
+                if not skip and CFG.hideMyTeam and myTeam and team == myTeam then
                     skip = true
                 end
 
